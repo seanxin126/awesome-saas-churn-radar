@@ -20,7 +20,6 @@ APIFY_SYNC_URL = (
 )
 
 
-# --- Draft quality gate (not committed) -------------------------------------
 # A signal only counts as a *buyer* signal if the author is seeking or leaving
 # a tool. Generic discussion that merely mentions a niche word (e.g. "email
 # deliverability is a pain") is dropped from the public weekly report.
