@@ -23,7 +23,7 @@ def fetch_from_apify(token: str, competitors: list[str], days_back: int = 7) -> 
     """Fetch live signals from SignalRadar Apify Actor."""
     payload = json.dumps({
         "competitors": competitors,
-        "nicheKeywords": ["cold email", "crm", "observability", "saas"],
+        "nicheKeywords": ["cold email", "deliverability", "cold outreach", "crm", "observability", "saas"],
         "sources": ["hackernews", "reddit_rss", "github_issues", "devto"],
         "subreddits": ["SaaS", "sales", "coldemail", "Observability", "CRMSoftware"],
         "daysBack": days_back,
