@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import urllib.request
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -17,6 +18,63 @@ APIFY_SYNC_URL = (
     "https://api.apify.com/v2/acts/"
     "seanxin~b2b-buying-intent-pain-radar/run-sync-get-dataset-items"
 )
+
+
+# --- Draft quality gate (not committed) -------------------------------------
+# A signal only counts as a *buyer* signal if the author is seeking or leaving
+# a tool. Generic discussion that merely mentions a niche word (e.g. "email
+# deliverability is a pain") is dropped from the public weekly report.
+# Tools whose users plausibly switch to another SaaS. Extend via --competitors.
+DEFAULT_COMPETITORS = "HubSpot,Datadog,Apollo.io,Instantly,Airtable,Notion"
+EXTRA_TRACKED_TOOLS = ["Lemlist", "Smartlead", "Mailchimp", "Klaviyo", "Parallels", "Kagi"]
+TRACKED_COMPETITORS = [c.strip().lower() for c in DEFAULT_COMPETITORS.split(",")] + [
+    c.lower() for c in EXTRA_TRACKED_TOOLS
+]
+
+# The author is evaluating / leaving a tool (first person or explicit ask).
+AUTHOR_INTENT = [
+    r"\b(i|we)('m| am| are|'re| have| 've)?\s+(been\s+)?(currently\s+)?(looking\s+for|switching|moving|migrating|considering|evaluating)\b",
+    r"\b(any|best|good|cheaper)\s+alternatives?\b",
+    r"\blooking\s+for\s+(an?\s+)?[\w.\s]{0,30}?alternatives?\b",
+    r"\bswitch(ing|ed)?\s+(from|away\s+from)\s+\w+",
+    r"\b(too|getting|so)\s+expensive\b",
+    r"\bprice\s+(hike|increase)\b",
+    r"\brenewal\b.{0,60}\b(increase|hike|2x|double)",
+    r"\bsubscription\s+(just\s+)?expired\b",
+    r"\b(cancel(l)?ed|cancelling)\s+(my|our)\b",
+]
+
+
+def mentions_tracked_tool(text: str) -> bool:
+    return any(re.search(r"\b" + re.escape(c) + r"\b", text) for c in TRACKED_COMPETITORS)
+
+
+def is_buyer_signal(item: dict) -> bool:
+    """Buyer signal = names a tracked SaaS tool AND the author is seeking or
+    leaving a tool. Topical mentions ("email deliverability is a pain") and
+    generic "X is an alternative to Y" product news do not qualify."""
+    text = f"{item.get('title') or ''} {item.get('snippet') or ''}".lower()
+    if not mentions_tracked_tool(text):
+        return False
+    return any(re.search(p, text) for p in AUTHOR_INTENT)
+
+
+def add_tracked_tools(competitors: list[str]) -> None:
+    for c in competitors:
+        c = c.strip().lower()
+        if c and c not in TRACKED_COMPETITORS:
+            TRACKED_COMPETITORS.append(c)
+
+
+def dedupe_by_thread(items: list[dict]) -> list[dict]:
+    """Keep the highest-scored item per discussion title (HN returns one row per comment)."""
+    seen: dict[str, dict] = {}
+    for item in items:
+        key = re.sub(r"\s+", " ", str(item.get("title") or item.get("url") or "")).strip().lower()
+        if key not in seen:
+            seen[key] = item
+    return list(seen.values())
+# ---------------------------------------------------------------------------
 
 
 def fetch_from_apify(token: str, competitors: list[str], days_back: int = 7) -> list[dict]:
@@ -43,8 +101,10 @@ def fetch_from_apify(token: str, competitors: list[str], days_back: int = 7) -> 
 
 def render_markdown(items: list[dict], generated_date: str) -> str:
     """Filter, sort, and render qualified intent signals as Markdown."""
-    qualified = [x for x in items if isinstance(x, dict) and int(x.get("intentScore", 0)) >= 3]
-    qualified.sort(key=lambda x: int(x.get("intentScore", 0)), reverse=True)
+    scored = [x for x in items if isinstance(x, dict) and int(x.get("intentScore", 0)) >= 3]
+    scored.sort(key=lambda x: int(x.get("intentScore", 0)), reverse=True)
+    qualified = dedupe_by_thread([x for x in scored if is_buyer_signal(x)])
+    dropped = len(scored) - len(qualified)
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for item in qualified:
@@ -56,13 +116,22 @@ def render_markdown(items: list[dict], generated_date: str) -> str:
         "",
         f"Total qualified switching/pain signals (`intentScore >= 3`): **{len(qualified)}**",
         "",
+    ]
+    if dropped:
+        lines.append(
+            f"_{dropped} scored item(s) hidden: duplicate thread or no buyer-intent phrase "
+            "(alternative / switching / looking for / too expensive / renewal / cancel ...)._"
+        )
+    if not qualified:
+        lines.extend(["_No buyer-intent signals found this week._", ""])
+    lines.extend([
         "> Powered by [SignalRadar on Apify Store](https://apify.com/seanxin/b2b-buying-intent-pain-radar)",
         "",
         "## Summary Table",
         "",
         "| Score | Category | Source | Title | Link |",
         "| :---: | :--- | :--- | :--- | :--- |",
-    ]
+    ])
 
     for item in qualified:
         score = item.get("intentScore", "-")
@@ -107,6 +176,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    add_tracked_tools(args.competitors.split(","))
+
     if args.fetch:
         token = os.environ.get("APIFY_TOKEN", "").strip()
         if not token:
@@ -120,6 +191,7 @@ def main() -> int:
     else:
         print("Error: Provide either --input <path> or --fetch.", file=sys.stderr)
         return 1
+
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     md = render_markdown(items, today)
